@@ -331,23 +331,43 @@ export class Gecko {
     // wasm.url: when wasm.compressed it's a zstd .zst we decode here (uncompressed size
     // from the inlined manifest); otherwise it's stream-compiled directly.
     {
-      const decoder = new ZSTDDecoder();
+      // The zstd decoder owns a WebAssembly.Memory that grows to hold the largest
+      // decode (~250 MB wasm) and never shrinks, and dataZst/zst are big compressed
+      // copies. Drop every reference once BOTH the data package and the engine wasm are
+      // decoded so the GC can reclaim them before the engine boots (iOS tab memory).
+      let decoder: ZSTDDecoder | null = new ZSTDDecoder();
       await decoder.init();
-      const dataZst = new Uint8Array(await (await fetch(geckoDataZst)).arrayBuffer());
+      let dataZst: Uint8Array | null = new Uint8Array(await (await fetch(geckoDataZst)).arrayBuffer());
+      let dataDone = false;
+      let wasmDone = false;
+      const release = () => {
+        if (dataDone && wasmDone) {
+          decoder = null;
+          dataZst = null;
+          console.log('[load] zstd decoder + compressed buffers released');
+        }
+      };
       // emscripten passes the uncompressed package size; decode is synchronous.
       moduleOpts.getPreloadedPackage = (_name: string, size: number): ArrayBuffer => {
+        if (!decoder || !dataZst) throw new Error('gecko.data already decoded');
         const u = decoder.decode(dataZst, size);
-        return u.byteLength === u.buffer.byteLength
+        const out = u.byteLength === u.buffer.byteLength
           ? (u.buffer as ArrayBuffer)
           : (u.slice().buffer as ArrayBuffer);
+        console.log('[load] gecko.data decoded ' + (size >> 20) + ' MB');
+        dataDone = true;
+        release();
+        return out;
       };
       moduleOpts.instantiateWasm = (imports: any, success: any) => {
         (async () => {
           let r: WebAssembly.WebAssemblyInstantiatedSource;
           if (wasmCompressed) {
-            const zst = new Uint8Array(await (await fetch(wasmUrl)).arrayBuffer());
-            const bytes = decoder.decode(zst, assets.wasmSize);
+            let zst: Uint8Array | null = new Uint8Array(await (await fetch(wasmUrl)).arrayBuffer());
+            let bytes: Uint8Array | null = decoder!.decode(zst, assets.wasmSize);
+            zst = null;
             r = await WebAssembly.instantiate(bytes as BufferSource, imports);
+            bytes = null;
           } else {
             try {
               r = await WebAssembly.instantiateStreaming(fetch(wasmUrl), imports);
@@ -357,7 +377,10 @@ export class Gecko {
               r = await WebAssembly.instantiate(bytes, imports);
             }
           }
+          console.log('[load] engine wasm instantiated');
           success(r.instance, r.module);
+          wasmDone = true;
+          release();
         })().catch((e) => printErr('[libxul] wasm instantiate failed: ' + e));
         return {};
       };
